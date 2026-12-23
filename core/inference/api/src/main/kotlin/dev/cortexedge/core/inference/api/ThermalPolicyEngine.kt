@@ -60,6 +60,24 @@ enum class LazyLoadMode(val nativeValue: Int) {
 }
 
 /**
+ * High-abstraction selector for the local (on-device) inference backend.
+ *
+ * [CORTEX_INFERENCE] (default): Hexagon NPU-first routing plus Cortex model-profile
+ * optimizations — [ModelProfilePresets] presets such as the Qwen4 mobile MoE profile are
+ * applied automatically when a load resolves its effective policy.
+ *
+ * [LLAMA_CPP] (optional): standard llama.cpp routing — when auto-selecting, Adreno OpenCL,
+ * then Vulkan, then ARM CPU are preferred and the Hexagon NPU is not auto-selected (it
+ * remains selectable only via an explicit [RuntimeTuningPolicy.preferredAccelerator]
+ * override) — with no automatic Cortex preset retuning.
+ */
+@Serializable
+enum class LocalInferenceBackend {
+    CORTEX_INFERENCE,
+    LLAMA_CPP,
+}
+
+/**
  * How engine profiles are resolved for a load.
  *
  * [AUTO] lets [ModelProfilePresets] route `qwen4exp` to its optimized mobile MoE profile
@@ -159,6 +177,11 @@ data class RuntimeTuningPolicy(
     val enableMtp: Boolean = false,
     val memoryHintMode: MemoryHintMode = MemoryHintMode.OFF,
     val engineProfileMode: EngineProfileMode = EngineProfileMode.AUTO,
+    /**
+     * Local backend selector. Defaulted so DataStore policies serialized before this field
+     * existed deserialize to [LocalInferenceBackend.CORTEX_INFERENCE] with zero migration.
+     */
+    val localBackend: LocalInferenceBackend = LocalInferenceBackend.CORTEX_INFERENCE,
 )
 
 /**

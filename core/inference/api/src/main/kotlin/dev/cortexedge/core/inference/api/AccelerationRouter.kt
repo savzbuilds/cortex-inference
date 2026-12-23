@@ -31,6 +31,7 @@ class AccelerationRouter {
         bundle: ModelBundle,
         hardware: HardwareProfile,
         preferredAccelerator: AcceleratorType? = null,
+        localBackend: LocalInferenceBackend = LocalInferenceBackend.CORTEX_INFERENCE,
         preferredKvQuant: KvCacheQuantization = KvCacheQuantization.Q8_0,
     ): AccelerationPlan {
         if (bundle.engineType == EngineType.OPENAI_REMOTE) {
@@ -45,7 +46,7 @@ class AccelerationRouter {
             )
         }
 
-        val candidates = buildOrderedCandidates(bundle, hardware, preferredAccelerator)
+        val candidates = buildOrderedCandidates(bundle, hardware, preferredAccelerator, localBackend)
         val primary = candidates.firstOrNull() ?: AcceleratorType.ARM_CPU
         val fallbacks = candidates.drop(1)
 
@@ -81,6 +82,7 @@ class AccelerationRouter {
         bundle: ModelBundle,
         hardware: HardwareProfile,
         preferred: AcceleratorType?,
+        localBackend: LocalInferenceBackend = LocalInferenceBackend.CORTEX_INFERENCE,
     ): List<AcceleratorType> {
         val supported = bundle.capabilities.supportedAccelerators
         val ordered = mutableListOf<AcceleratorType>()
@@ -113,11 +115,15 @@ class AccelerationRouter {
                 ordered += AcceleratorType.ARM_CPU
             }
             EngineType.LLAMA_CPP -> {
-                // Tier 1: Hexagon NPU (if bundle explicitly supports ggml-hexagon)
-                if (AcceleratorType.HEXAGON_NPU in supported) {
-                    addIfEligible(AcceleratorType.HEXAGON_NPU, hardware.hasHexagonNpu)
+                if (localBackend == LocalInferenceBackend.CORTEX_INFERENCE) {
+                    // Tier 1: Hexagon NPU (if bundle explicitly supports ggml-hexagon)
+                    if (AcceleratorType.HEXAGON_NPU in supported) {
+                        addIfEligible(AcceleratorType.HEXAGON_NPU, hardware.hasHexagonNpu)
+                    }
                 }
-                // Tier 2: Adreno OpenCL preferred on Snapdragon, then Vulkan
+                // Tier 2: Adreno OpenCL preferred on Snapdragon, then Vulkan. Under
+                // LLAMA_CPP the Hexagon NPU is not auto-selected: it is only added first
+                // by the explicit `preferred` block above when the user overrides to it.
                 addIfEligible(AcceleratorType.ADRENO_OPENCL, hardware.hasAdrenoOpenCl)
                 addIfEligible(AcceleratorType.VULKAN_GPU, hardware.hasVulkan)
                 // Tier 3: ARMv9 CPU

@@ -56,6 +56,18 @@ android {
         }
     }
 
+    buildTypes {
+        // Keep -O3 -DNDEBUG for peak native inference speed in debug APKs while still
+        // enabling debug.cortex.* backend tuning/profiling properties in debug builds only.
+        getByName("debug") {
+            externalNativeBuild {
+                cmake {
+                    cppFlags += "-DCORTEX_ENABLE_DEBUG_PROPS=1"
+                }
+            }
+        }
+    }
+
     testOptions {
         unitTests.all { test ->
             test.useJUnitPlatform()

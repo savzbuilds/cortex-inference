@@ -511,6 +511,7 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
     static const bool backend_inited = []() {
         static constexpr const char* kLlamaLogTag = "CortexLlama";
         static constexpr const char* kVulkanLogTag = "CortexVulkan";
+        static constexpr const char* kHexagonLogTag = "CortexHexagon";
 #ifdef __ANDROID__
         // ggml-vulkan reports failures (e.g. "compute pipeline creation failed for ...")
         // via std::cerr, bypassing llama_log_set, so route stderr to logcat too. The
@@ -551,37 +552,69 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
         };
         static LogcatErrBuf logcat_err_buf;
         std::cerr.rdbuf(&logcat_err_buf);
-        // Per-device Vulkan workarounds via debug.* properties, applied before
-        // llama_backend_init() reads the GGML_VK_* env vars.
-        auto apply_android_vulkan_debug_props = []() {
-            static constexpr const char* kPropHardwareVulkan = "ro.hardware.vulkan";
-            static constexpr const char* kAdrenoVulkanHardware = "adreno";
-            static constexpr const char* kEnvForceMmvq = "GGML_VK_FORCE_MMVQ";
-            static constexpr const char* kEnvDisableMmvq = "GGML_VK_DISABLE_MMVQ";
-            static constexpr const char* kEnvFlagEnabled = "1";
-            char value[PROP_VALUE_MAX];
-#ifndef NDEBUG
-            struct VulkanPropMapping { const char* prop; const char* env; };
-            constexpr VulkanPropMapping kMappings[] = {
-                {"debug.cortex.vk.disable_idot", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT"},
-                {"debug.cortex.vk.disable_fusion", "GGML_VK_DISABLE_FUSION"},
-                {"debug.cortex.vk.disable_gdn_chunked", "GGML_VK_DISABLE_GDN_CHUNKED"},
-                {"debug.cortex.vk.disable_fa_sparse", "GGML_VK_FA_SPARSE_DISABLE"},
-                {"debug.cortex.vk.disable_f16", "GGML_VK_DISABLE_F16"},
-                {"debug.cortex.vk.disable_async", "GGML_VK_DISABLE_ASYNC"},
-                {"debug.cortex.vk.disable_coopmat", "GGML_VK_DISABLE_COOPMAT"},
-                {"debug.cortex.vk.disable_mmvq", kEnvDisableMmvq},
-                {"debug.cortex.vk.force_mmvq", kEnvForceMmvq},
-                {"debug.cortex.vk.disable_codegen", "GGML_VK_DISABLE_CODEGEN"},
-                {"debug.cortex.vk.max_nodes", "GGML_VK_MAX_NODES_PER_SUBMIT"},
-            };
-            for (const VulkanPropMapping& mapping : kMappings) {
-                if (__system_property_get(mapping.prop, value) > 0 && value[0] != '\0' &&
-                    setenv(mapping.env, value, 1) == 0) {
-                    __android_log_print(ANDROID_LOG_INFO, kVulkanLogTag,
-                                        "applying %s=%s -> %s", mapping.prop, value, mapping.env);
+        // Shared debug.* -> env bridge for per-device accelerator tuning,
+        // applied before llama_backend_init() reads the GGML_* env vars.
+        // Debug-only: release builds have zero debug-prop overhead.
+        static constexpr const char* kPropHardwareVulkan = "ro.hardware.vulkan";
+        static constexpr const char* kAdrenoVulkanHardware = "adreno";
+        static constexpr const char* kEnvForceMmvq = "GGML_VK_FORCE_MMVQ";
+        static constexpr const char* kEnvDisableMmvq = "GGML_VK_DISABLE_MMVQ";
+        static constexpr const char* kEnvFlagEnabled = "1";
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+        struct EnvPropMapping { const char* prop; const char* env; };
+        auto apply_env_prop_mappings =
+            [](const EnvPropMapping* mappings, size_t count, const char* log_tag) {
+                char value[PROP_VALUE_MAX];
+                for (size_t i = 0; i < count; ++i) {
+                    const EnvPropMapping& mapping = mappings[i];
+                    if (__system_property_get(mapping.prop, value) > 0 && value[0] != '\0' &&
+                        setenv(mapping.env, value, 1) == 0) {
+                        __android_log_print(ANDROID_LOG_INFO, log_tag,
+                                            "applying %s=%s -> %s", mapping.prop, value, mapping.env);
+                    }
                 }
-            }
+            };
+        static constexpr EnvPropMapping kVulkanMappings[] = {
+            {"debug.cortex.vk.disable_idot", "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT"},
+            {"debug.cortex.vk.disable_fusion", "GGML_VK_DISABLE_FUSION"},
+            {"debug.cortex.vk.disable_gdn_chunked", "GGML_VK_DISABLE_GDN_CHUNKED"},
+            {"debug.cortex.vk.disable_fa_sparse", "GGML_VK_FA_SPARSE_DISABLE"},
+            {"debug.cortex.vk.disable_f16", "GGML_VK_DISABLE_F16"},
+            {"debug.cortex.vk.disable_async", "GGML_VK_DISABLE_ASYNC"},
+            {"debug.cortex.vk.disable_coopmat", "GGML_VK_DISABLE_COOPMAT"},
+            {"debug.cortex.vk.disable_mmvq", kEnvDisableMmvq},
+            {"debug.cortex.vk.force_mmvq", kEnvForceMmvq},
+            {"debug.cortex.vk.disable_codegen", "GGML_VK_DISABLE_CODEGEN"},
+            {"debug.cortex.vk.max_nodes", "GGML_VK_MAX_NODES_PER_SUBMIT"},
+        };
+        static constexpr EnvPropMapping kHexagonMappings[] = {
+            {"debug.cortex.hex.profile", "GGML_HEXAGON_PROFILE"},
+            {"debug.cortex.hex.verbose", "GGML_HEXAGON_VERBOSE"},
+            {"debug.cortex.hex.oppoll", "GGML_HEXAGON_OPPOLL"},
+            {"debug.cortex.hex.opbatch", "GGML_HEXAGON_OPBATCH"},
+            {"debug.cortex.hex.opqueue", "GGML_HEXAGON_OPQUEUE"},
+            {"debug.cortex.hex.opfusion", "GGML_HEXAGON_OPFUSION"},
+            {"debug.cortex.hex.oplower", "GGML_HEXAGON_OPLOWER"},
+            {"debug.cortex.hex.rt_repack", "GGML_HEXAGON_RT_REPACK"},
+            {"debug.cortex.hex.power_mode", "GGML_HEXAGON_POWER_MODE"},
+            {"debug.cortex.hex.mm_select", "GGML_HEXAGON_MM_SELECT"},
+            {"debug.cortex.hex.fa_select", "GGML_HEXAGON_FA_SELECT"},
+            {"debug.cortex.hex.gdn_select", "GGML_HEXAGON_GDN_SELECT"},
+            {"debug.cortex.hex.ssm_select", "GGML_HEXAGON_SSM_SELECT"},
+            {"debug.cortex.hex.nhvx", "GGML_HEXAGON_NHVX"},
+            {"debug.cortex.hex.nhmx", "GGML_HEXAGON_NHMX"},
+            {"debug.cortex.hex.vtcm_size", "GGML_HEXAGON_VTCM_SIZE"},
+            {"debug.cortex.hex.hostbuf", "GGML_HEXAGON_HOSTBUF"},
+            {"debug.cortex.hex.mbuf", "GGML_HEXAGON_MBUF"},
+            {"debug.cortex.hex.opfilter", "GGML_HEXAGON_OPFILTER"},
+        };
+#endif
+        auto apply_android_vulkan_debug_props = [&]() {
+            char value[PROP_VALUE_MAX];
+#ifdef CORTEX_ENABLE_DEBUG_PROPS
+            apply_env_prop_mappings(kVulkanMappings,
+                                    sizeof(kVulkanMappings) / sizeof(kVulkanMappings[0]),
+                                    kVulkanLogTag);
 #endif
             // Adreno workaround (all builds): force MMVQ by default unless either
             // MMVQ env var is already set (via debug props in debug builds, or directly).
@@ -590,7 +623,7 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
                 std::getenv(kEnvDisableMmvq) == nullptr &&
                 std::getenv(kEnvForceMmvq) == nullptr &&
                 setenv(kEnvForceMmvq, kEnvFlagEnabled, 0) == 0) {
-#ifndef NDEBUG
+#ifdef CORTEX_ENABLE_DEBUG_PROPS
                 __android_log_print(ANDROID_LOG_INFO, kVulkanLogTag,
                                     "Adreno Vulkan: enabling GGML_VK_FORCE_MMVQ=1 by default to "
                                     "avoid Adreno shader-link failure on "
@@ -604,7 +637,18 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
 #endif
             }
         };
-        apply_android_vulkan_debug_props();
+        auto apply_android_hexagon_debug_props = [&]() {
+#ifdef CORTEX_ENABLE_DEBUG_PROPS
+            apply_env_prop_mappings(kHexagonMappings,
+                                    sizeof(kHexagonMappings) / sizeof(kHexagonMappings[0]),
+                                    kHexagonLogTag);
+#endif
+        };
+        auto apply_android_backend_debug_props = [&]() {
+            apply_android_vulkan_debug_props();
+            apply_android_hexagon_debug_props();
+        };
+        apply_android_backend_debug_props();
 #endif
         // Route ggml/llama.cpp diagnostics to logcat so load/init failures are
         // debuggable on-device instead of vanishing into stderr. Register
@@ -641,6 +685,29 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
         return true;
     }();
     (void)backend_inited;
+
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+    // Debug-only Hexagon bool overrides ("0"/"1"), read on every create() so
+    // HTP behaviour can be benchmarked live on-device without rebuilding.
+    // Returns 0/1 for a valid value, -1 when unset or invalid (default kept).
+    static constexpr const char* kHexagonLogTag = "CortexHexagon";
+    static constexpr const char* kHexPropOpOffload = "debug.cortex.hex.op_offload";
+    static constexpr const char* kHexPropOffloadKqv = "debug.cortex.hex.offload_kqv";
+    static constexpr const char* kHexPropCpuMoeAll = "debug.cortex.hex.cpu_moe_all";
+    static constexpr const char* kHexBoolZero = "0";
+    static constexpr const char* kHexBoolOne = "1";
+    auto hexagon_bool_prop = [](const char* prop) -> int {
+        char value[PROP_VALUE_MAX];
+        if (__system_property_get(prop, value) <= 0 || value[0] == '\0') {
+            return -1;
+        }
+        if (std::strcmp(value, kHexBoolZero) == 0) return 0;
+        if (std::strcmp(value, kHexBoolOne) == 0) return 1;
+        __android_log_print(ANDROID_LOG_WARN, kHexagonLogTag,
+                            "ignoring invalid %s=%s (expected 0 or 1)", prop, value);
+        return -1;
+    };
+#endif
 
     llama_model_params mparams = llama_model_default_params();
     mparams.load_mode = opts.use_mmap ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
@@ -695,13 +762,25 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
     // -----------------------------------------------------------------------
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
     std::vector<std::string> pattern_storage;
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+    // debug.cortex.hex.cpu_moe_all=0 on HEXAGON: skip the all-experts-on-CPU
+    // override so HTP claims HTP-native experts/MTP block on-device (no rebuild).
+    const bool hexagon_cpu_moe_all_disabled =
+        opts.accelerator == HEXAGON && hexagon_bool_prop(kHexPropCpuMoeAll) == 0;
+    if (hexagon_cpu_moe_all_disabled) {
+        __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                            "debug.cortex.hex.cpu_moe_all=0: skipping all-experts-on-CPU override");
+    }
+#else
+    const bool hexagon_cpu_moe_all_disabled = false;
+#endif
     if (opts.accelerator != CPU) {
         if (opts.offload_large_embeddings_to_cpu) {
             tensor_buft_overrides.push_back(
                 {kPerLayerTokenEmbdPattern, ggml_backend_cpu_buffer_type()});
         }
 
-        if (opts.cpu_moe_layers == kCpuMoeLayersAllOnCpu) {
+        if (opts.cpu_moe_layers == kCpuMoeLayersAllOnCpu && !hexagon_cpu_moe_all_disabled) {
             // Every routed expert in RAM: one global FFN-expert pattern covers all layers.
 #ifdef CORTEX_HAS_LLAMA_COMMON
             tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
@@ -785,6 +864,28 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
             cparams.offload_kqv = false;
             cparams.op_offload = false;
         }
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+        if (opts.accelerator == HEXAGON) {
+            if (const int op_offload = hexagon_bool_prop(kHexPropOpOffload); op_offload == 0) {
+                cparams.op_offload = false;
+                __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                                    "debug.cortex.hex.op_offload=0: cparams.op_offload=false");
+            } else if (op_offload == 1) {
+                cparams.op_offload = true;
+                __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                                    "debug.cortex.hex.op_offload=1: cparams.op_offload=true");
+            }
+            if (const int offload_kqv = hexagon_bool_prop(kHexPropOffloadKqv); offload_kqv == 0) {
+                cparams.offload_kqv = false;
+                __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                                    "debug.cortex.hex.offload_kqv=0: cparams.offload_kqv=false");
+            } else if (offload_kqv == 1) {
+                cparams.offload_kqv = true;
+                __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                                    "debug.cortex.hex.offload_kqv=1: cparams.offload_kqv=true");
+            }
+        }
+#endif
         // opts.accelerator != CPU is not sufficient on its own: CPU-only builds
         // (cortex.vulkan=false) register no GPU device even when a GPU accelerator
         // was requested, so also require a GPU/IGPU device to be registered at

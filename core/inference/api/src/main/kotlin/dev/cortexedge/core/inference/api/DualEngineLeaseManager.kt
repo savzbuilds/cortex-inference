@@ -39,6 +39,7 @@ class DualEngineLeaseManager(
     private val logger: CortexLogger = StdoutCortexLogger,
     private val onBeforeLocalLoad: suspend () -> Unit = {},
     private val executionFallbackPolicy: ExecutionFallbackPolicy = ExecutionFallbackPolicy.FALLBACK_TO_NON_GPU,
+    private val localBackends: Map<LocalInferenceBackend, InferenceBackend> = emptyMap(),
 ) : ModelLeaseManager {
 
     private val localMutex = Mutex()
@@ -81,13 +82,18 @@ class DualEngineLeaseManager(
         contextTokens: Int,
         block: suspend (ActiveModelLease) -> T,
     ): AppResult<T> {
-        val backend = backends[bundle.engineType]
-            ?: return AppResult.Failure(
-                AppError.BackendUnavailable(
-                    backendName = bundle.engineType.name,
-                    message = "No registered InferenceBackend for ${bundle.engineType}",
-                ),
-            )
+        // Preliminary resolution for the remote / pre-load check uses the raw tuning policy;
+        // local loads re-resolve inside localMutex against the effective tuning (below).
+        val backend = if (bundle.engineType == EngineType.LLAMA_CPP) {
+            localBackends[runtimeTuningPolicy.localBackend] ?: backends[bundle.engineType]
+        } else {
+            backends[bundle.engineType]
+        } ?: return AppResult.Failure(
+            AppError.BackendUnavailable(
+                backendName = bundle.engineType.name,
+                message = "No registered InferenceBackend for ${bundle.engineType}",
+            ),
+        )
 
         // Remote models bypass local heavyweight memory & GPU locks.
         if (!bundle.isLocal) {
@@ -112,11 +118,21 @@ class DualEngineLeaseManager(
         return localMutex.withLock {
             val effectiveHardware = hardware.copy(thermalState = _thermalState.value)
             val effectiveTuning = ModelProfilePresets.resolveEffectivePolicy(bundle, runtimeTuningPolicy)
+            val effectiveBackend = if (bundle.engineType == EngineType.LLAMA_CPP) {
+                localBackends[effectiveTuning.localBackend] ?: backends[bundle.engineType]
+            } else {
+                backends[bundle.engineType]
+            } ?: return@withLock AppResult.Failure(
+                AppError.BackendUnavailable(
+                    backendName = bundle.engineType.name,
+                    message = "No registered InferenceBackend for ${bundle.engineType} (localBackend=${effectiveTuning.localBackend})",
+                ),
+            )
             if (effectiveTuning !== runtimeTuningPolicy) {
                 logger.i(TAG, "Applying Qwen4 Mobile MoE profile for ${bundle.displayName} (accel=${effectiveTuning.preferredAccelerator}, mtp=${effectiveTuning.enableMtp}, nMax=${effectiveTuning.speculativeMaxDraftTokens}, memHint=${effectiveTuning.memoryHintMode})")
             }
             val chosenAccelerator = preferredAccelerator ?: effectiveTuning.preferredAccelerator
-            val rawPlan = router.route(bundle, effectiveHardware, chosenAccelerator)
+            val rawPlan = router.route(bundle, effectiveHardware, chosenAccelerator, localBackend = effectiveTuning.localBackend)
             val filteredPlan = if (effectiveTuning.allowHexagonNpu) {
                 rawPlan
             } else {
@@ -144,7 +160,7 @@ class DualEngineLeaseManager(
 
             // Evict any competing local engine or different loaded model first.
             val current = activeLocalBackend
-            if (current != null && (current !== backend || current.loadedModelId != bundle.id)) {
+            if (current != null && (current !== effectiveBackend || current.loadedModelId != bundle.id)) {
                 logger.i(TAG, "Unloading previous local backend ${current.engineType} (${current.loadedModelId}) before loading ${bundle.id}")
                 current.unload()
                 activeLocalBackend = null
@@ -155,25 +171,25 @@ class DualEngineLeaseManager(
                 _activeGpuOwner.value = null
             }
 
-            val loadedPlanResult = loadWithFallback(backend, bundle, plan, effectiveContextTokens, effectiveTuning)
+            val loadedPlanResult = loadWithFallback(effectiveBackend, bundle, plan, effectiveContextTokens, effectiveTuning)
             val effectivePlan = when (loadedPlanResult) {
                 is AppResult.Success -> loadedPlanResult.value
                 is AppResult.Failure -> return@withLock loadedPlanResult
             }
 
-            activeLocalBackend = backend
+            activeLocalBackend = effectiveBackend
             activeLocalPlan = effectivePlan
             _activeLocalModelId.value = bundle.id
             _activeGpuOwner.value = if (effectivePlan.primary.usesGpu()) bundle.engineType else null
 
             activeLeaseCount++
             try {
-                AppResult.Success(block(ActiveModelLease(bundle, backend, effectivePlan)))
+                AppResult.Success(block(ActiveModelLease(bundle, effectiveBackend, effectivePlan)))
             } catch (t: CancellationException) {
                 // Coroutine cancellation must never be swallowed or retried.
                 throw t
             } catch (t: Throwable) {
-                attemptExecutionFallback(backend, bundle, effectivePlan, effectiveContextTokens, t, block, effectiveTuning)
+                attemptExecutionFallback(effectiveBackend, bundle, effectivePlan, effectiveContextTokens, t, block, effectiveTuning)
                     ?: AppResult.Failure(AppError.Unknown(t.message ?: "Local inference execution error", t))
             } finally {
                 activeLeaseCount--

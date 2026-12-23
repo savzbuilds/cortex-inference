@@ -151,7 +151,11 @@ object ModelProfilePresets {
         bundle: ModelBundle,
         policy: RuntimeTuningPolicy,
     ): RuntimeTuningPolicy =
-        if (policy.engineProfileMode == EngineProfileMode.AUTO && isQwen4Exp(bundle)) {
+        // LLAMA_CPP runs standard llama.cpp defaults: no automatic Cortex preset retuning.
+        // [applyPreset] / [recommendFor] remain available for explicit user invocation.
+        if (policy.localBackend != LocalInferenceBackend.CORTEX_INFERENCE) {
+            policy
+        } else if (policy.engineProfileMode == EngineProfileMode.AUTO && isQwen4Exp(bundle)) {
             applyPreset(bundle, policy)
         } else {
             policy

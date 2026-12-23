@@ -115,6 +115,11 @@ class InferenceAutoOptimizer(
     ): Flow<AutoTuneProgress> = flow {
         val ceiling = estimatePracticalDecodeCeilingTokSec(bundle, hardware, initialPolicy.contextTokens)
 
+        val allowed = ModelProfilePresets.allowedAcceleratorsFor(bundle)
+        val supported = bundle.capabilities.supportedAccelerators
+        fun canProbe(type: AcceleratorType, hwAvailable: Boolean): Boolean =
+            hwAvailable && (supported.isEmpty() || type in supported) && (allowed == null || type in allowed)
+
         val baseLevers: List<(RuntimeTuningPolicy) -> Pair<String, RuntimeTuningPolicy>?> = listOf(
             { best ->
                 val candidate = best.copy(decodeThreadsOverride = 4, prefillThreadsOverride = 4)
@@ -166,25 +171,49 @@ class InferenceAutoOptimizer(
                 }
             },
             { best ->
-                if (!hardware.hasVulkan || best.preferredAccelerator == AcceleratorType.VULKAN_GPU) {
+                if (!initialPolicy.allowHexagonNpu || !canProbe(AcceleratorType.HEXAGON_NPU, hardware.hasHexagonNpu) ||
+                    best.preferredAccelerator == AcceleratorType.HEXAGON_NPU
+                ) {
                     null
                 } else {
-                    val candidate = best.copy(
+                    "Backend: Hexagon NPU" to best.copy(
+                        preferredAccelerator = AcceleratorType.HEXAGON_NPU,
+                        gpuLayersOverride = -1,
+                    )
+                }
+            },
+            { best ->
+                if (!canProbe(AcceleratorType.ADRENO_OPENCL, hardware.hasAdrenoOpenCl) ||
+                    best.preferredAccelerator == AcceleratorType.ADRENO_OPENCL
+                ) {
+                    null
+                } else {
+                    "Backend: Adreno OpenCL" to best.copy(
+                        preferredAccelerator = AcceleratorType.ADRENO_OPENCL,
+                        gpuLayersOverride = -1,
+                    )
+                }
+            },
+            { best ->
+                if (!canProbe(AcceleratorType.VULKAN_GPU, hardware.hasVulkan) ||
+                    best.preferredAccelerator == AcceleratorType.VULKAN_GPU
+                ) {
+                    null
+                } else {
+                    "Backend: Vulkan GPU" to best.copy(
                         preferredAccelerator = AcceleratorType.VULKAN_GPU,
                         gpuLayersOverride = -1,
                     )
-                    if (candidate == best) null else "Backend: Vulkan GPU" to candidate
                 }
             },
             { best ->
                 if (best.preferredAccelerator == AcceleratorType.ARM_CPU) {
                     null
                 } else {
-                    val candidate = best.copy(
+                    "Backend: ARMv9 CPU" to best.copy(
                         preferredAccelerator = AcceleratorType.ARM_CPU,
                         gpuLayersOverride = 0,
                     )
-                    if (candidate == best) null else "Backend: ARMv9 CPU" to candidate
                 }
             },
         )
@@ -192,8 +221,12 @@ class InferenceAutoOptimizer(
         // splits. Generated from GGUF MoE metadata + live headroom, so dense and small
         // bundles contribute no extra probes at all.
         val moeLevers: List<(RuntimeTuningPolicy) -> Pair<String, RuntimeTuningPolicy>?> =
-            MoEHybridCandidates.levers(bundle, hardware).map { lever ->
-                { best -> lever.apply(best)?.let { candidate -> lever.name to candidate } }
+            if (allowed != null && AcceleratorType.VULKAN_GPU !in allowed) {
+                emptyList()
+            } else {
+                MoEHybridCandidates.levers(bundle, hardware).map { lever ->
+                    { best -> lever.apply(best)?.let { candidate -> lever.name to candidate } }
+                }
             }
         val levers: List<(RuntimeTuningPolicy) -> Pair<String, RuntimeTuningPolicy>?> =
             baseLevers + moeLevers

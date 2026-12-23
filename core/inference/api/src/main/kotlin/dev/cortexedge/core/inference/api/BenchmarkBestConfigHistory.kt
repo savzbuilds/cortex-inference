@@ -44,6 +44,7 @@ data class BenchmarkBestEntry(
     val engineTag: String = DEFAULT_ENGINE_TAG,
 ) {
     companion object {
+        const val CORTEX_ENGINE_TAG = "Cortex Inference"
         const val DEFAULT_ENGINE_TAG = "llama.cpp"
     }
 }
