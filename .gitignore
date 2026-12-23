@@ -1,0 +1,46 @@
+# Gradle & Android Studio
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+**/.cxx/
+.externalNativeBuild/
+**/.externalNativeBuild/
+.navigation/
+output-metadata.json
+
+# Native binaries & model weights (NEVER commit multi-GB weights)
+*.gguf
+*.litertlm
+*.task
+*.onnx
+*.bin
+*.apk
+*.aab
+*.ap_
+*.dex
+*.so
+*.a
+*.o
+
+# Keystores & secrets
+*.jks
+*.keystore
+keystore.properties
+secrets.properties
+.env
+.env.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*~
+*.swp
+.pi/
+
+# Vendored native sources (fetched, never committed; see scripts/fetch-llama.sh)
+third_party/llama.cpp/
