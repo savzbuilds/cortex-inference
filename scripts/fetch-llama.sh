@@ -34,7 +34,20 @@ CURRENT="$(git -C "$DEST" rev-parse HEAD 2>/dev/null || true)"
 if [[ "$CURRENT" != "$LLAMA_CPP_REVISION" ]]; then
     echo "Checking out pinned llama.cpp revision ${LLAMA_CPP_REVISION:0:12}"
     git -C "$DEST" fetch origin "$LLAMA_CPP_REVISION" || git -C "$DEST" fetch origin
-    git -C "$DEST" checkout "$LLAMA_CPP_REVISION"
+    git -C "$DEST" checkout --force "$LLAMA_CPP_REVISION"
+fi
+# Reset tracked files to the pinned revision so patches apply cleanly and idempotently.
+git -C "$DEST" reset --hard "$LLAMA_CPP_REVISION" >/dev/null
+
+# Apply Cortex patches on top of the pinned upstream tree (tracked in patches/llama.cpp).
+PATCH_DIR="$ROOT/patches/llama.cpp"
+if [[ -d "$PATCH_DIR" ]]; then
+    shopt -s nullglob
+    for patch in "$PATCH_DIR"/*.patch; do
+        echo "Applying llama.cpp patch: $(basename "$patch")"
+        git -C "$DEST" apply "$patch"
+    done
+    shopt -u nullglob
 fi
 
 echo "llama.cpp ready at ${LLAMA_CPP_REVISION:0:12}: $DEST"

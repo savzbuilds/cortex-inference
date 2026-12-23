@@ -1,0 +1,292 @@
+diff --git i/src/llama-moe-cache.cpp w/src/llama-moe-cache.cpp
+index a6c46e5c5..7075f9a8b 100644
+--- i/src/llama-moe-cache.cpp
++++ w/src/llama-moe-cache.cpp
+@@ -524,6 +524,159 @@ static size_t llama_moe_cache_mem_available() {
+ #endif
+ }
+ 
++// host RAM cache of recently uploaded host experts: a direct-I/O miss is read from flash once and
++// later uses are uploaded from RAM. Controlled by LLAMA_MOE_CACHE_WARM_MIB (MiB, default 0 = off)
++// and LLAMA_MOE_CACHE_HOT_FILE (lines "<layer> <expert>", optional # comments; never evicted).
++struct moe_warm_cache {
++    struct entry {
++        std::vector<uint8_t> data;
++        uint64_t last_use = 0;
++        bool     hot      = false;
++        bool     valid    = false;
++    };
++
++    size_t   budget = 0;
++    size_t   total  = 0;
++    uint64_t tick   = 0;
++    bool     active = false;
++    ggml_backend_t current_backend = nullptr;
++    size_t   hits = 0;
++    size_t   misses = 0;
++    size_t   ram_bytes = 0;
++    std::unordered_map<const uint8_t *, entry> entries;
++    std::unordered_set<uint64_t> hot_keys; // (layer << 32) | expert
++    std::vector<const uint8_t *> pending;  // entries allocated in the current batch
++    std::unordered_map<ggml_backend_t, std::vector<std::vector<uint8_t>>> retired;
++
++    void init(size_t budget_bytes, size_t n_layer, int64_t n_expert) {
++        budget = budget_bytes;
++        active = budget > 0;
++        if (!active) {
++            return;
++        }
++        const char * path = getenv("LLAMA_MOE_CACHE_HOT_FILE");
++        if (path != nullptr && *path != '\0') {
++            std::ifstream f(path);
++            if (!f) {
++                LLAMA_LOG_WARN("%s: cannot open hot expert file %s\n", __func__, path);
++            } else {
++                std::string line;
++                while (std::getline(f, line)) {
++                    const size_t hash = line.find('#');
++                    if (hash != std::string::npos) {
++                        line.resize(hash);
++                    }
++                    for (char & c : line) {
++                        if (c == ',') {
++                            c = ' ';
++                        }
++                    }
++                    std::istringstream ss(line);
++                    int64_t il = -1;
++                    int64_t e  = -1;
++                    if (!(ss >> il >> e)) {
++                        continue;
++                    }
++                    if (il < 0 || il >= (int64_t) n_layer || e < 0 || e >= n_expert) {
++                        continue;
++                    }
++                    hot_keys.insert(((uint64_t) (uint32_t) il << 32) | (uint64_t) (uint32_t) e);
++                }
++            }
++        }
++        LLAMA_LOG_INFO("%s: warm host cache: %.2f MiB budget, %zu hot experts\n", __func__,
++            budget/1024.0/1024.0, hot_keys.size());
++    }
++
++    bool is_hot(int32_t il, int32_t e) const {
++        return hot_keys.count(((uint64_t) (uint32_t) il << 32) | (uint64_t) (uint32_t) e) != 0;
++    }
++
++    // the backend is synchronized before the next layer's copy(), safe to free evicted buffers of this backend
++    void begin_layer(ggml_backend_t backend) {
++        if (!active) { return; }
++        current_backend = backend;
++        retired[backend].clear();
++    }
++
++    const uint8_t * find(const uint8_t * src, size_t size) {
++        if (!active) {
++            return nullptr;
++        }
++        auto it = entries.find(src);
++        if (it == entries.end() || !it->second.valid || it->second.data.size() != size) {
++            misses++;
++            return nullptr;
++        }
++        it->second.last_use = ++tick;
++        hits++;
++        ram_bytes += size;
++        return it->second.data.data();
++    }
++
++    uint8_t * alloc(const uint8_t * src, size_t size, bool hot) {
++        if (!active || size == 0 || size > budget) {
++            return nullptr;
++        }
++        auto it = entries.find(src);
++        if (it != entries.end()) {
++            if (it->second.valid) {
++                it->second.last_use = ++tick;
++                return nullptr;
++            }
++            return it->second.data.data();
++        }
++        while (total + size > budget) {
++            auto victim = entries.end();
++            for (auto e = entries.begin(); e != entries.end(); ++e) {
++                if (!e->second.valid || e->second.hot) {
++                    continue;
++                }
++                if (victim == entries.end() || e->second.last_use < victim->second.last_use) {
++                    victim = e;
++                }
++            }
++            if (victim == entries.end()) {
++                return nullptr;
++            }
++            total -= victim->second.data.size();
++            retired[current_backend].push_back(std::move(victim->second.data));
++            entries.erase(victim);
++        }
++        entry & en = entries[src];
++        en.data.assign(size, 0);
++        en.last_use = ++tick;
++        en.hot = hot;
++        en.valid = false;
++        total += size;
++        pending.push_back(src);
++        return en.data.data();
++    }
++
++    void finish_batch(bool ok) {
++        if (!active) {
++            return;
++        }
++        if (!ok) {
++            for (const uint8_t * src : pending) {
++                auto it = entries.find(src);
++                if (it != entries.end() && !it->second.valid) {
++                    total -= it->second.data.size();
++                    entries.erase(it);
++                }
++            }
++        } else {
++            for (const uint8_t * src : pending) {
++                auto it = entries.find(src);
++                if (it != entries.end()) {
++                    it->second.valid = true;
++                }
++            }
++        }
++        pending.clear();
++    }
++};
++
+ // reads host experts from the mmap'd model files with O_DIRECT into a ring of pinned slots, and uploads each slot as soon as its read is done
+ // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
+ struct moe_cache_reader {
+@@ -532,6 +685,7 @@ struct moe_cache_reader {
+         size_t          offs; // in dst
+         const uint8_t * src;  // in a mapping
+         size_t          size;
++        uint8_t       * cache = nullptr; // optional cache destination for the bytes read through direct I/O
+     };
+ 
+     static constexpr int32_t n_threads = 8;
+@@ -565,6 +719,7 @@ struct moe_cache_reader {
+         const uint8_t * src;
+         size_t          skew;   // of src in buf
+         size_t          n;      // bytes uploaded
++        uint8_t       * cache;  // optional warm cache destination for the bytes read
+     };
+ 
+     struct slot {
+@@ -766,6 +921,10 @@ struct moe_cache_reader {
+         }
+     }
+ 
++    bool maps(const uint8_t * p, size_t size) const {
++        return find(p, size) != nullptr;
++    }
++
+     // the ranges outside of the mappings with direct I/O are uploaded from their source
+     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+         const auto it = stages.find(backend);
+@@ -791,7 +950,7 @@ struct moe_cache_reader {
+                 const size_t n      = std::min(r.size - done, slot_size - skew);
+                 const size_t n_read = GGML_PAD(skew + n, f->align);
+                 const size_t start  = offs - skew;
+-                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n });
++                pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done, skew, n, r.cache != nullptr ? r.cache + done : nullptr });
+                 done += n;
+             }
+         }
+@@ -833,6 +992,9 @@ struct moe_cache_reader {
+                 }
+             }
+             if (p.buf != nullptr && state[i] == 1) {
++                if (p.cache != nullptr) {
++                    std::memcpy(p.cache, p.buf + p.skew, p.n);
++                }
+                 ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                 slot & s = st.slots[(st.next + i) % st.slots.size()];
+                 if (s.event) {
+@@ -1164,6 +1326,7 @@ struct llama_moe_cache::impl {
+     } hp;
+ 
+     std::unique_ptr<moe_cache_reader> reader;
++    moe_warm_cache warm;
+     std::vector<moe_cache_reader::range> uploads;
+     moe_cache_pins pins;
+     std::vector<uint8_t> staging; // see read_upload
+@@ -1628,6 +1791,14 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        if (!no_alloc && reader) {
++            const char * env_warm = std::getenv("LLAMA_MOE_CACHE_WARM_MIB");
++            const long long warm_mib = env_warm != nullptr && *env_warm != '\0' ? std::atoll(env_warm) : 0;
++            if (warm_mib > 0) {
++                warm.init((size_t) warm_mib * 1024ull * 1024ull, layers.size(), (int64_t) model.hparams.n_expert);
++            }
++        }
++
+         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
+         for (size_t ig = 0; ig < groups.size(); ++ig) {
+             const group & g = groups[ig];
+@@ -2490,6 +2661,7 @@ struct llama_moe_cache::impl {
+         ids.resize(ggml_nelements(sel));
+         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+         ggml_backend_synchronize(backend);
++        warm.begin_layer(backend);
+ 
+         if (trace != nullptr) {
+             write_trace(il, n_used);
+@@ -2525,6 +2697,31 @@ struct llama_moe_cache::impl {
+             ggml_tensor       * bank = g.banks[ip];
+             const size_t expert_size = w->nb[2];
+             const bool use_reader    = reader && !pins.has(w);
++            if (g.host && use_reader && warm.active) {
++                for (const auto & f : fills) {
++                    const size_t offs = (size_t) f.expert*expert_size;
++                    const uint8_t * src = (const uint8_t *) w->data + offs;
++                    const uint8_t * cached = warm.find(src, expert_size);
++                    if (cached != nullptr) {
++                        uploads.push_back({ bank, (size_t) f.slot*expert_size, cached, expert_size });
++                    } else {
++                        uint8_t * dst_warm = reader->maps(src, expert_size)
++                            ? warm.alloc(src, expert_size, warm.is_hot(il, f.expert))
++                            : nullptr;
++                        uploads.push_back({ bank, (size_t) f.slot*expert_size, src, expert_size, dst_warm });
++                    }
++                    bytes += expert_size;
++                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
++                            const int64_t rows = g.scale_rows[ip][k];
++                            const size_t scale_size = rows*sizeof(float);
++                            ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + (size_t) f.expert*rows, (size_t) f.slot*scale_size, scale_size);
++                            bytes += scale_size;
++                        }
++                    }
++                }
++                continue;
++            }
+             for (size_t i = 0; i < fills.size();) {
+                 size_t n = 1;
+                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+@@ -2557,6 +2754,7 @@ struct llama_moe_cache::impl {
+             reader->upload(backend, uploads);
+             uploads.clear();
+         }
++        warm.finish_batch(reader != nullptr && reader->ok);
+ 
+         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
+         st.hits   += n_hit;
+@@ -2882,6 +3080,10 @@ struct llama_moe_cache::impl {
+         if (reader) {
+             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+         }
++        if (warm.budget > 0) {
++            LLAMA_LOG_INFO("llama_moe_cache: warm host cache: %.2f MiB budget, %zu hits, %zu misses, %.2f MiB served from RAM\n",
++                warm.budget/1024.0/1024.0, warm.hits, warm.misses, warm.ram_bytes/1024.0/1024.0);
++        }
+         for (const device & d : devices) {
+             if (d.borrow.ig >= 0) {
+                 LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),

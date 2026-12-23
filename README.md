@@ -58,6 +58,8 @@ Requires an Android SDK with NDK and CMake 3.31.6, JDK 21.
 ./gradlew :core:inference:llama:assembleDebug -Pcortex.vulkan=true -Pcortex.opencl=true -Pcortex.hexagon=true
 ```
 
+`scripts/fetch-llama.sh` resets `third_party/llama.cpp` to the pinned revision and applies tracked patches from `patches/llama.cpp/` (see `docs/moe-cache-warm-host-cache.md`).
+
 The native build without a llama.cpp checkout compiles the JNI bridge against
 a diagnostic stub backend instead, so CI can compile the bridge without
 fetching upstream.

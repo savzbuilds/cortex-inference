@@ -111,7 +111,8 @@ object ModelProfilePresets {
                 flashAttention = true,
                 useMmap = true,
                 lazyLoadMode = LazyLoadMode.ON,
-                moeCacheMib = 0,
+                // Honor a user-chosen expert cache (default 0 stays the safe S24 Ultra default).
+                moeCacheMib = basePolicy.moeCacheMib.coerceAtLeast(0),
                 offloadLargeEmbeddingsToCpu = true,
                 // S24 Ultra benchmark winner: 2.2x prefill, 720 MiB lower peak RSS, +12.5% decode.
                 memoryHintMode = MemoryHintMode.PLE_RANDOM,

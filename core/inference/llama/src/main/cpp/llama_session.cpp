@@ -608,6 +608,13 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
             {"debug.cortex.hex.mbuf", "GGML_HEXAGON_MBUF"},
             {"debug.cortex.hex.opfilter", "GGML_HEXAGON_OPFILTER"},
         };
+        static constexpr EnvPropMapping kMoeCacheMappings[] = {
+            {"debug.cortex.moe.trace", "LLAMA_MOE_CACHE_TRACE"},
+            {"debug.cortex.moe.direct_io", "LLAMA_MOE_CACHE_DIRECT_IO"},
+            {"debug.cortex.moe.in_graph", "LLAMA_MOE_CACHE_IN_GRAPH"},
+            {"debug.cortex.moe.warm_mib", "LLAMA_MOE_CACHE_WARM_MIB"},
+            {"debug.cortex.moe.hot_file", "LLAMA_MOE_CACHE_HOT_FILE"},
+        };
 #endif
         auto apply_android_vulkan_debug_props = [&]() {
             char value[PROP_VALUE_MAX];
@@ -647,6 +654,11 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
         auto apply_android_backend_debug_props = [&]() {
             apply_android_vulkan_debug_props();
             apply_android_hexagon_debug_props();
+#ifdef CORTEX_ENABLE_DEBUG_PROPS
+            apply_env_prop_mappings(kMoeCacheMappings,
+                                    sizeof(kMoeCacheMappings) / sizeof(kMoeCacheMappings[0]),
+                                    kHexagonLogTag);
+#endif
         };
         apply_android_backend_debug_props();
 #endif
@@ -706,6 +718,20 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
         __android_log_print(ANDROID_LOG_WARN, kHexagonLogTag,
                             "ignoring invalid %s=%s (expected 0 or 1)", prop, value);
         return -1;
+    };
+    auto moe_float_prop = [](const char* prop, float lo, float hi) -> float {
+        char value[PROP_VALUE_MAX];
+        if (__system_property_get(prop, value) <= 0 || value[0] == '\0') {
+            return -1.0f;
+        }
+        char* end = nullptr;
+        const float parsed = std::strtof(value, &end);
+        if (end == value || end == nullptr || *end != '\0' || !(parsed >= lo && parsed <= hi)) {
+            __android_log_print(ANDROID_LOG_WARN, kHexagonLogTag,
+                                "ignoring invalid %s=%s (expected %.2f..%.2f)", prop, value, lo, hi);
+            return -1.0f;
+        }
+        return parsed;
     };
 #endif
 
@@ -902,6 +928,14 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
             // disables it, so dense and non-tuned models are unaffected.
             cparams.moe_cache_size =
                 static_cast<size_t>(opts.moe_cache_mib) * static_cast<size_t>(kMibBytes);
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+            const float cpu_share = moe_float_prop("debug.cortex.moe.cpu_share", 0.0f, 1.0f);
+            if (cpu_share >= 0.0f) {
+                cparams.moe_cache_cpu_share = cpu_share;
+                __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                    "debug.cortex.moe.cpu_share=%.2f: cparams.moe_cache_cpu_share=%.2f", cpu_share, cpu_share);
+            }
+#endif
         } else if (opts.accelerator == CPU && opts.moe_cache_mib > 0) {
             __android_log_print(
                 ANDROID_LOG_INFO,

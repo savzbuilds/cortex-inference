@@ -147,6 +147,14 @@ class ModelProfilePresetsTest {
     }
 
     @Test
+    fun `recommendFor honors explicit moeCacheMib for qwen4exp while default stays 0`() {
+        assertEquals(64, ModelProfilePresets.recommendFor(qwen4Bundle, RuntimeTuningPolicy(moeCacheMib = 64)).policyDelta.moeCacheMib)
+        assertEquals(128, ModelProfilePresets.recommendFor(qwen4Bundle, RuntimeTuningPolicy(moeCacheMib = 128)).policyDelta.moeCacheMib)
+        assertEquals(0, ModelProfilePresets.recommendFor(qwen4Bundle, RuntimeTuningPolicy()).policyDelta.moeCacheMib)
+        assertEquals(64, ModelProfilePresets.applyPreset(qwen4Bundle, RuntimeTuningPolicy(moeCacheMib = 64)).moeCacheMib)
+    }
+
+    @Test
     fun `recommendFor leaves non-qwen4 models on the standard policy unchanged`() {
         val basePolicy = RuntimeTuningPolicy(
             contextTokens = 8192,

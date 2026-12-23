@@ -69,12 +69,20 @@ object MoeExpertOffload {
 /**
  * Named active-expert GPU cache presets for [RuntimeTuningPolicy.moeCacheMib]
  * (`llama_context_params::moe_cache_size`). Zero disables the cache, which is also the
- * default so non-MoE models are unaffected.
+ * default so non-MoE models are unaffected. [MINIMAL_MIB] and [COMPACT_MIB] are small
+ * presets for constrained devices and experiments; [MoEHybridCandidates] does not probe
+ * them, only the larger presets.
  */
 object MoeCachePreset {
 
     /** No expert cache (default). */
     const val DISABLED_MIB: Int = 0
+
+    /** Minimal cache for 12 GB devices where larger caches trigger LMKD. */
+    const val MINIMAL_MIB: Int = 64
+
+    /** Compact cache for experiments pairing Beast Mode with HTP0 moe_cache. */
+    const val COMPACT_MIB: Int = 128
 
     /** Small cache: covers a couple of active experts on tight-RAM devices. */
     const val SMALL_MIB: Int = 256
@@ -86,7 +94,7 @@ object MoeCachePreset {
     const val LARGE_MIB: Int = 1024
 
     /** Every preset offered in Settings, smallest first. */
-    val OPTIONS_MIB: List<Int> = listOf(DISABLED_MIB, SMALL_MIB, MEDIUM_MIB, LARGE_MIB)
+    val OPTIONS_MIB: List<Int> = listOf(DISABLED_MIB, MINIMAL_MIB, COMPACT_MIB, SMALL_MIB, MEDIUM_MIB, LARGE_MIB)
 
     /** Bytes in one MiB, used when converting a preset to `moe_cache_size`. */
     const val BYTES_PER_MIB: Long = 1024L * 1024L
