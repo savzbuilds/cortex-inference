@@ -405,7 +405,7 @@ class DualEngineLeaseManager(
             val cfg = desiredPrimaryCfg.copy(
                 accelerator = accelerator,
                 gpuLayers = gpuLayers,
-                moeCacheMib = if (accelerator.usesGpu()) desiredPrimaryCfg.moeCacheMib else 0,
+                moeCacheMib = if (accelerator.supportsMoeCache()) desiredPrimaryCfg.moeCacheMib else 0,
             )
             when (val res = backend.load(bundle, cfg)) {
                 is AppResult.Success -> {
@@ -456,6 +456,10 @@ class DualEngineLeaseManager(
         this == AcceleratorType.ADRENO_OPENCL ||
             this == AcceleratorType.VULKAN_GPU ||
             this == AcceleratorType.LITERT_GPU
+
+    // ggml-hexagon reports GGML_BACKEND_DEVICE_TYPE_GPU, so llama_moe_cache works on HEXAGON_NPU too.
+    private fun AcceleratorType.supportsMoeCache(): Boolean =
+        usesGpu() || this == AcceleratorType.HEXAGON_NPU
 
     companion object {
         private const val TAG = "DualEngineLease"

@@ -1,0 +1,29 @@
+# MoE cache: LRU, pins, borrow — hot-expert pre-pinning
+Scope: `third_party/llama.cpp/src/llama-moe-cache.{cpp,h}`. FACT unless marked SUGGESTION; every claim cited.
+
+## 1. ClassLRU mechanics (FACT)
+- One `moe_cache_lru` per layer-group; `slot_map[il][e]` is the device slot or `n_slots`+ if uncached (`llama-moe-cache.cpp:48-52,64,85-93`).
+- 8 frequency classes, `n_class=8`; class `= min(7, floor(log2(CRF)))` (`llama-moe-cache.cpp:54,151-158`); one LRU list per class, head = LRU (`llama-moe-cache.cpp:67-73`).
+- CRF is decayed use count, half-life 128 tokens, `decay(d)=2^(-d/128)`; `use()` does `crf=fma(crf,decay(clock[il]-last_use),1)` then stamps `last_use` (`llama-moe-cache.cpp:55,160-170`); `clock[il]` is per-layer tokens, advanced by `n_tokens` in `plan()` (`llama-moe-cache.cpp:75-77,348`); CRF survives eviction (`llama-moe-cache.cpp:50`) and `reset_slots()` (`llama-moe-cache.cpp:96-115`).
+- `plan()`: dedupes ids via `seen_gen`, calls `use()` on each, promotes hits to the MRU end of their class and counts them, collects the rest as misses (`llama-moe-cache.cpp:251-286`); lowest-CRF misses may go to CPU zero-slots instead of being cached (`llama-moe-cache.cpp:288-329`).
+- Victim: an empty slot first, else per-class LRU head skipping current-plan selections, choosing max `age/2^class` (`llama-moe-cache.cpp:195-239`); misses fill in expert order, evicted `slot_map` entries reset to `empty` (`llama-moe-cache.cpp:332-347`).
+- Small (≤8 tokens): `lookup_in_graph()` requires `dev.ok`, no eval callback, and `n_tokens<=max_in_graph=8` (`llama-moe-cache.cpp:1097-1100,2278-2283`); device runs `build_assign`/`build_fill`/`build_book` (`llama-moe-cache.cpp:3005-3029`); hits/misses are device counters read back in `download()` plus host-part `n_cpu` into `stats_small` (`llama-moe-cache.cpp:2227-2239`).
+- Larger (9–32 tokens): host `copy()` callback reads ids and calls `plan()` (`llama-moe-cache.cpp:2294-2298,2499-2506`); stats split at `ids<=8*n_expert_used` into `stats_small`/`stats_large` (`llama-moe-cache.cpp:2561-2565`). `copy_experts()` is read-only for large batches: returns 0 if borrowed or device state is newer, copies only contiguous cached runs (`llama-moe-cache.cpp:2409-2436`).
+
+## 2. `moe_cache_pins` (FACT)
+- Page-locks mmap'd host expert tensors in place via `ggml_backend_register_host_buffer`, only for `-lm auto`, not `--no-host`, with mappings present (`llama-moe-cache.cpp:903-915`); sole caller is the cache constructor, over all cached host-group experts (`llama-moe-cache.cpp:1565-1579`).
+- Budget: at most RAM/2 − 4 GiB (÷#GPUs on Windows), capped by free RAM − 4 GiB, counted process-wide; each whole weight is pinned exactly or the loop breaks (`llama-moe-cache.cpp:954-991`); ref-counted process-wide table, unpinned at refs 0 (`llama-moe-cache.cpp:854-891`).
+- Interaction: `pins.has(w)` makes `copy()` skip the direct-I/O reader (`llama-moe-cache.cpp:2527`) and makes `upload_experts()` return false (`llama-moe-cache.cpp:3148-3151`); pinned weights also satisfy `supports_in_graph()` (`llama-moe-cache.cpp:2124-2130`). Pins lock host pages only — they allocate no device slot (`llama-moe-cache.cpp:49-52`).
+- No public API: `moe_cache_pins` is an anonymous-namespace struct held privately by `impl` (`llama-moe-cache.cpp:854,1168`); `llama_moe_cache` exposes no pin method (`llama-moe-cache.h:53-131`).
+
+## 3. Borrow mechanism (FACT)
+- Public `borrow(backend, size, plan_only)` is once-per-context, by byte budget only (`llama-moe-cache.h:117-119`); `borrow_create()` moves the last layers of the largest eligible host group into a new compute-buffer group sized by `size/slot_bytes`, asserting the source is empty (`llama-moe-cache.cpp:2639-2652,2675-2708`).
+- `build_borrow()` adds banks as first graph tensors only for decoder ubatches `<= borrow_n_tokens` (`llama-moe-cache.cpp:2764-2780`); `borrow_n_tokens` counts down from `max_batch=32` while offloading (`llama-moe-cache.cpp:1235-1238`).
+- Invalidation: `borrow_prepare()` clears `b.buf` if a graph lacks banks, and on move/reallocation zeroes banks, downloads state, `reset_group()` (CRF kept), marks `host_newer` (`llama-moe-cache.cpp:2817-2851`); public `borrow_invalidate()` only nulls `b.buf` (`llama-moe-cache.cpp:3194-3198`, `llama-moe-cache.h:125-126`).
+
+## 4. Hot-expert pin list feasibility
+FACT: no API takes a per-layer expert list, and init zeroes CRF/`last_use`/`clock` with every `slot_map` set to `empty` (`llama-moe-cache.cpp:85-93,1532-1539`); `plan()` reacts only to ids actually selected (`llama-moe-cache.cpp:251-286`). `pin()` pins whole tensors (`ggml_nbytes(t)`, containment in a mapping) (`llama-moe-cache.cpp:935-948`) — not per-expert slices. `borrow()` picks layers by size, never experts (`llama-moe-cache.cpp:2639-2708,2740-2747`).
+SUGGESTION A (warm device cache): add a prime step after slot-map init (`llama-moe-cache.cpp:1532-1539`) that, per hot `(il,e)`, sets `crf`/`last_use`/`clock`, assigns a slot via `victim()`/`key_of`/`move()`, uploads all expert tensors + scales to the banks, and sets `g.dev.host_newer` so `upload()` syncs device state (`llama-moe-cache.cpp:2141-2166`); re-run it after `borrow_prepare()` resets borrowed groups (`llama-moe-cache.cpp:2847-2851`).
+SUGGESTION B (faster source): extend `pin()` to byte ranges (`w->data + e*nb[2]`, `nb[2]`) and order hot ranges first — touches `pin()` signature/ranges (`llama-moe-cache.cpp:905,921-948`), its call site (`llama-moe-cache.cpp:1577-1578`), and `has()` granularity (`llama-moe-cache.cpp:872-873,897-900`); this speeds uploads only, it does not warm slots.
+SUGGESTION C: use `borrow(backend, size)` only as a capacity lever for last layers, not as an expert-pinning mechanism (`llama-moe-cache.h:117-119`).
+Verdict (FACT): existing public APIs cannot pre-pin or pre-warm a hot-expert list — a core patch (A, optionally B) is required.
