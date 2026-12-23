@@ -1,0 +1,303 @@
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -393,6 +393,12 @@
+     return false;
+ }
+ 
++// the +1 padding slot at the end of a bank is only needed for CUDA MMQ reading past the last expert, HTP0 banks must be exact-sized
++static bool llama_moe_cache_needs_extra_slot(ggml_backend_buffer_type_t buft) {
++    const char * name = ggml_backend_buft_name(buft);
++    return name == nullptr || strncmp(name, "HTP", 3) != 0;
++}
++
+ // weights in CPU memory: host weights are uploaded from their data, the others are read with ggml_backend_tensor_get
+ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
+     if (t->buffer == nullptr || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+@@ -1494,12 +1500,13 @@
+         n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+         auto alloc_size = [&](const group & g, int32_t n_slots) {
+             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
++            const int32_t extra = llama_moe_cache_needs_extra_slot(devices[g.id].buft) ? 1 : 0;
+             size_t res = 0;
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+-                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + 1), alignment);
++                res += GGML_PAD(g.ref[ip]->nb[2]*(n_slots + n_zero + extra), alignment);
+                 for (int64_t rows : g.scale_rows[ip]) {
+                     if (rows > 0) {
+-                        res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
++                        res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + extra), alignment);
+                     }
+                 }
+             }
+@@ -1601,16 +1608,18 @@
+                 continue;
+             }
+             ggml_context * ctx = devices[g.id].ctx.get();
++            const int32_t extra = llama_moe_cache_needs_extra_slot(devices[g.id].buft) ? 1 : 0;
++            const int64_t bank_slots = g.n_slots + n_zero + extra;
+             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                 const ggml_tensor * t = g.ref[ip];
+-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
++                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], bank_slots);
+                 GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
+                 g.banks.push_back(bank);
+                 llama_moe_cache_scales scale_banks = {};
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (g.scale_rows[ip][k] > 0) {
+-                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
++                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], bank_slots);
+                         ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
+                     }
+                 }
+@@ -1624,7 +1633,8 @@
+                 l.scales.resize(l.experts.size());
+                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                     ggml_tensor * bank   = g.banks[ip];
+-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
++                    ggml_tensor * cached = (extra == 0 && n_zero == 0) ? bank :
++                        ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                     llama_moe_cache_scales bound = scales[ip];
+                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+@@ -1773,6 +1783,10 @@
+                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
+                     direct_io = atoi(env_direct_io) != 0;
+                 }
++                if (std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.host_bytes > 0 && !llama_moe_cache_needs_extra_slot(d.buft); })) {
++                    LLAMA_LOG_INFO("%s: HTP device present, direct I/O off: HTP uses slice-aligned uploads without the direct I/O reader\n", __func__);
++                    direct_io = false;
++                }
+                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                     mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
+@@ -2878,7 +2892,7 @@
+             // n_move >= 1 needs n_fit >= n_slots/(2*n_layers - 1)
+             const int64_t n_need = std::max<int64_t>(n_min, ((int64_t) gs.n_slots + 2*n_layers - 2)/(2*n_layers - 1));
+             LLAMA_LOG_INFO("%s: %s: the MoE cache does not use the compute buffer: %.2f MiB are free during generation and one layer needs %.2f MiB\n", __func__, name,
+-                    size/1024.0/1024.0, (n_need + n_zero + 1)*slot_bytes/1024.0/1024.0);
++                    size/1024.0/1024.0, (n_need + n_zero + (llama_moe_cache_needs_extra_slot(devices[id].buft) ? 1 : 0))*slot_bytes/1024.0/1024.0);
+             return;
+         }
+         const int32_t n_slots = std::min(n_fit, n_move*n_expert);
+@@ -2981,7 +2995,8 @@
+                 ggml_build_forward_expand(g.gf, t);
+                 return t;
+             };
+-            const int64_t n_total = gb.n_slots + n_zero + 1;
++            const int32_t extra = llama_moe_cache_needs_extra_slot(devices[gb.id].buft) ? 1 : 0;
++            const int64_t n_total = gb.n_slots + n_zero + extra;
+             for (size_t ip = 0; ip < gb.ref.size(); ++ip) {
+                 const ggml_tensor * t = gb.ref[ip];
+                 ggml_tensor * bank = ggml_new_tensor_3d(g.ctx0, t->type, t->ne[0], t->ne[1], n_total);
+@@ -3018,7 +3033,8 @@
+             }
+             group & g = groups[b.ig];
+             const ggml_tensor * first = db.banks[0];
+-            GGML_ASSERT(first->buffer != nullptr && first->data != nullptr && first->ne[2] == g.n_slots + n_zero + 1);
++            const int32_t extra = llama_moe_cache_needs_extra_slot(devices[g.id].buft) ? 1 : 0;
++            GGML_ASSERT(first->buffer != nullptr && first->data != nullptr && first->ne[2] == g.n_slots + n_zero + extra);
+ 
+             // copy() uploads the misses to the banks of this graph
+             g.banks       = db.banks;
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -70,6 +70,7 @@
+ }
+ 
+ void htp_repack_tensor_tiled(struct ggml_tensor * t, const void * data, size_t size);
++void htp_repack_tensor_tiled_range(struct ggml_tensor * t, const void * data, size_t offset, size_t size);
+ void htp_unpack_tensor_tiled(void * data, const struct ggml_tensor * t, size_t offset, size_t size);
+ 
+ #endif // HTP_REPACK_H
+--- a/ggml/src/ggml-hexagon/htp-repack.cpp
++++ b/ggml/src/ggml-hexagon/htp-repack.cpp
+@@ -239,9 +239,9 @@
+ // --- Generic 32x32 tile grid walkers for block-32 and float types ---
+ 
+ template <typename Fn>
+-static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
++static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn, bool allow_threads = true) {
+     int n_threads = 1;
+-    if (slice_bytes > 128 * 1024) {
++    if (allow_threads && slice_bytes > 128 * 1024) {
+         for (int nt : { 4, 3, 2 }) {
+             if (n_col_tiles % nt == 0) {
+                 n_threads = nt;
+@@ -300,7 +300,7 @@
+                     pack_tile(tile_dst, src_slice, ne0, ne1, row_stride, ct, kt);
+                 }
+             }
+-        });
++        }, end_slice - start_slice > 1);
+     }
+ }
+ 
+@@ -755,9 +755,6 @@
+ template <typename BlockT, typename PackKtFn>
+ static void repack_kquant_to_tiled_grid(ggml_tensor * t, const void * data, size_t offset, size_t size,
+                                         size_t tile_size, PackKtFn && pack_kt) {
+-    GGML_ASSERT(offset == 0);
+-    GGML_UNUSED(size);
+-
+     const BlockT * src_matrix = (const BlockT *) data;
+     const int64_t ne0 = t->ne[0];
+     const int64_t ne1 = t->ne[1];
+@@ -770,8 +767,17 @@
+     const size_t matrix_size = (size_t) n_col_tiles * n_k_tiles * tile_size;
+     const int64_t sb_per_row = ne0 / QK_K;
+ 
+-    for (int64_t slice_idx = 0; slice_idx < ne2 * ne3; slice_idx++) {
+-        const BlockT * src_slice = src_matrix + slice_idx * (ne1 * sb_per_row);
++    const size_t slice_size = (size_t) ne1 * sb_per_row * sizeof(BlockT);
++    GGML_ASSERT(offset % slice_size == 0);
++    GGML_ASSERT(size % slice_size == 0);
++    const int64_t start_slice = (int64_t) (offset / slice_size);
++    int64_t end_slice = (int64_t) ((offset + size + slice_size - 1) / slice_size);
++    if (end_slice > ne2 * ne3) {
++        end_slice = ne2 * ne3;
++    }
++
++    for (int64_t slice_idx = start_slice; slice_idx < end_slice; slice_idx++) {
++        const BlockT * src_slice = src_matrix + (slice_idx - start_slice) * (ne1 * sb_per_row);
+         uint8_t * matrix_dst     = (uint8_t *) t->data + slice_idx * matrix_size;
+         const size_t ct_bytes    = (size_t) n_k_tiles * tile_size;
+ 
+@@ -791,7 +797,7 @@
+                     pack_kt(tile, &src_row[kt / 8], row, kt % 8);
+                 }
+             }
+-        });
++        }, end_slice - start_slice > 1);
+     }
+ }
+ 
+@@ -1705,70 +1711,70 @@
+ 
+ // --- Top-level Repack / Unpack Dispatchers ---
+ 
+-void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t size) {
++void htp_repack_tensor_tiled_range(ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     switch (tensor->type) {
+         case GGML_TYPE_Q1_0:
+-            repack_q1_0_tiled(tensor, data, 0, size);
++            repack_q1_0_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q4_0:
+         case GGML_TYPE_IQ4_NL:
+-            repack_q4_0_tiled(tensor, data, 0, size);
++            repack_q4_0_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q4_1:
+-            repack_q4_1_tiled(tensor, data, 0, size);
++            repack_q4_1_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q5_0:
+-            repack_q5_0_tiled(tensor, data, 0, size);
++            repack_q5_0_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q5_1:
+-            repack_q5_1_tiled(tensor, data, 0, size);
++            repack_q5_1_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q8_0:
+-            repack_q8_0_tiled(tensor, data, 0, size);
++            repack_q8_0_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_MXFP4:
+-            repack_mxfp4_tiled(tensor, data, 0, size);
++            repack_mxfp4_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_NVFP4:
+-            repack_nvfp4_tiled(tensor, data, 0, size);
++            repack_nvfp4_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_F8_E4M3:
+-            repack_f8_e4m3_to_tiled(tensor, data, 0, size);
++            repack_f8_e4m3_to_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_IQ2_XXS:
+-            repack_iq2_xxs_tiled(tensor, data, 0, size);
++            repack_iq2_xxs_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_IQ4_XS:
+-            repack_iq4_xs_tiled(tensor, data, 0, size);
++            repack_iq4_xs_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q2_0:
+-            repack_q2_0_tiled(tensor, data, 0, size);
++            repack_q2_0_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q2_K:
+-            repack_q2_K_tiled(tensor, data, 0, size);
++            repack_q2_K_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q3_K:
+-            repack_q3_K_tiled(tensor, data, 0, size);
++            repack_q3_K_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q4_K:
+-            repack_q4_K_tiled(tensor, data, 0, size);
++            repack_q4_K_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q5_K:
+-            repack_q5_K_tiled(tensor, data, 0, size);
++            repack_q5_K_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_Q6_K:
+-            repack_q6_K_tiled(tensor, data, 0, size);
++            repack_q6_K_tiled(tensor, data, offset, size);
+             break;
+         case GGML_TYPE_F16:
+-            repack_float_to_f16_tiled<uint16_t>(tensor, data, 0, size,
++            repack_float_to_f16_tiled<uint16_t>(tensor, data, offset, size,
+                 [](uint16_t v) { return v; });
+             break;
+         case GGML_TYPE_F32:
+-            repack_float_to_f16_tiled<float>(tensor, data, 0, size,
++            repack_float_to_f16_tiled<float>(tensor, data, offset, size,
+                 [](float v) { return (uint16_t) GGML_FP32_TO_FP16(v); });
+             break;
+         case GGML_TYPE_BF16:
+-            repack_float_to_f16_tiled<ggml_bf16_t>(tensor, data, 0, size,
++            repack_float_to_f16_tiled<ggml_bf16_t>(tensor, data, offset, size,
+                 [](ggml_bf16_t v) { return (uint16_t) GGML_FP32_TO_FP16(GGML_BF16_TO_FP32(v)); });
+             break;
+         default:
+@@ -1776,6 +1782,10 @@
+     }
+ }
+ 
++void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t size) {
++    htp_repack_tensor_tiled_range(tensor, data, 0, size);
++}
++
+ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
+     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+ 
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -701,6 +701,12 @@
+     HEX_VERBOSE("ggml-hex: %s set-tensor %s : data %p offset %zu size %zu usage %d flags 0x%x\n",
+         sess->c_name(), tensor->name, data, offset, size, (int) buffer->usage, ggml_hexagon_tensor_get_flags(tensor));
+ 
++    const uint32_t flags = ggml_hexagon_tensor_get_flags(tensor);
++    if ((flags & HTP_TENSOR_TILED) && size > 0) {
++        htp_repack_tensor_tiled_range(tensor, data, offset, size);
++        return;
++    }
++
+     if (htp_tensor_is_stored_f16(tensor)) {
+         htp_pack_tensor_lowered_f16(tensor, data, offset, size);
+         return;
+@@ -840,6 +846,10 @@
+         if (is_weights) {
+             ggml_hexagon_tensor_set_flags(tensors[i], HTP_TENSOR_WEIGHT);
+         }
++        if ((ggml_hexagon_tensor_get_flags(tensors[i]) & HTP_TENSOR_TILED) && sizes[i] > 0) {
++            htp_repack_tensor_tiled_range(tensors[i], data[i], offsets[i], sizes[i]);
++            continue;
++        }
+         if (htp_tensor_is_stored_f16(tensors[i])) {
+             htp_pack_tensor_lowered_f16(tensors[i], data[i], offsets[i], sizes[i]);
+             continue;

@@ -719,6 +719,7 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
                             "ignoring invalid %s=%s (expected 0 or 1)", prop, value);
         return -1;
     };
+    static constexpr const char* kHexPropNoCpuRepack = "debug.cortex.hex.no_cpu_repack";
     auto moe_float_prop = [](const char* prop, float lo, float hi) -> float {
         char value[PROP_VALUE_MAX];
         if (__system_property_get(prop, value) <= 0 || value[0] == '\0') {
@@ -754,6 +755,19 @@ std::unique_ptr<LlamaSession> LlamaSession::create(const LoadOptions& opts, std:
     }
     mparams.n_gpu_layers = (opts.accelerator == CPU) ? 0 : opts.gpu_layers;
     mparams.load_mtp = opts.enable_mtp;
+    bool no_cpu_repack = opts.accelerator == HEXAGON && opts.moe_cache_mib > 0;
+#if defined(__ANDROID__) && defined(CORTEX_ENABLE_DEBUG_PROPS)
+    if (const int prop_no_cpu_repack = hexagon_bool_prop(kHexPropNoCpuRepack); prop_no_cpu_repack == 1) {
+        no_cpu_repack = true;
+    } else if (prop_no_cpu_repack == 0) {
+        no_cpu_repack = false;
+    }
+#endif
+    if (no_cpu_repack) {
+        mparams.use_extra_bufts = false;
+        __android_log_print(ANDROID_LOG_INFO, kHexagonLogTag,
+                            "MoE cache on Hexagon: mparams.use_extra_bufts=false (expert tensors stay in plain host memory)");
+    }
     // Isolate the requested accelerator: restrict mparams.devices to only
     // matching backends (CPU-only, Vulkan-only, OpenCL-only, or HTP-only)
     // so co-built Vulkan/OpenCL/Hexagon backends cannot leak into each

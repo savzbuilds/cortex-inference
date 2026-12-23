@@ -52,3 +52,16 @@ contiguity, non-view, `ne[0] >= 32`, `ne[0] % 32 == 0`, `ne[3] == 1`
 - Uncertainty: this checkout gives no evidence on Q1_0 quality for this
   model, on whether a Q1_0/IQ2_XXS file exists, or on whether every tensor
   passes the shape gates — verify those outside this checkout.
+
+## Qwen4-35B-A3B-Q2_K verified HTP0-native (2026-12-23)
+
+`bartowski/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q2_K.gguf` (26,324,848,928 bytes,
+912 tensors incl. MTP block 40) uses only supported expert types: `Q2_K`,
+`Q4_K`, `Q5_K`, `Q4_0` (plus PLE `Q4_0`, embeddings/output `Q8_0`).
+
+With `cpuMoe=ALL_CPU` + `mparams.use_extra_bufts=false` (no 2.77 GiB
+`CPU_REPACK` buffer) and patch `0002-htp-moe-cache-host-path.patch`, the HTP0
+MoE cache path engages for 39+ layers: `moeCacheMib=1024` gives 32.35% hit
+rate and 0.37 tok/s decode on S24 Ultra (vs 0.16 tok/s `moeCacheMib=0`).
+Larger caches (`1280`/`1536` MiB) overflow HTP fastrpc IOVA and abort with
+`fastrpc_mmap failed`; keep `moeCacheMib <= 1024` on S24.
